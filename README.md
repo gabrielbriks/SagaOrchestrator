@@ -1,82 +1,169 @@
-# Saga Orchestration Simplificado com MassTransit (.NET)
+# Saga Orchestration com MassTransit (.NET)
 
-Projeto simples para explorar os conceitos de SAGA e sua utilização com Orquestração
+Projeto didático e direto ao ponto para aprender o padrão Saga com abordagem de Orquestração usando MassTransit + Automatonymous no .NET. Serve tanto para quem está começando quanto para referência rápida.
 
 ## O que é uma Saga?
 
-Uma **Saga** é um padrão de arquitetura usado para coordenar transações distribuídas em sistemas de microsserviços. Em vez de uma transação única e atômica, a Saga divide o processo em várias etapas menores, cada uma com sua própria lógica de sucesso e compensação (rollback).
+Uma **Saga** coordena uma transação longa dividida em várias etapas distribuídas. Em vez de travar tudo numa transação única, cada etapa executa de forma independente e, se algo falhar, executamos ações de compensação (um "rollback lógico").
 
-- **Exemplo simples:**
-  - Você faz um pedido online.
-  - O sistema tenta processar o pagamento.
-  - Se o pagamento der certo, agenda a entrega.
-  - Se o pagamento falhar, cancela o pedido.
+- **Exemplo mental:**
+  - Você faz um pedido.
+  - Processa pagamento.
+  - Se aprovado, agenda entrega.
+  - Se falhar, cancela o pedido.
 
-Cada etapa pode ser feita por um serviço diferente, e a Saga garante que tudo aconteça na ordem certa, ou que seja "desfeito" se algo der errado.
+## Orquestração vs. Coreografia
 
-## O que é Orquestração de Saga?
+- **Orquestração:** um orquestrador central controla o fluxo (este projeto).
+- **Coreografia:** cada serviço reage a eventos e toma decisões sem um "chefe".
 
-Existem duas formas principais de implementar Sagas:
-- **Orquestração:** Um serviço central (o orquestrador) controla todo o fluxo, dizendo para cada serviço o que fazer.
-- **Coreografia:** Cada serviço reage a eventos e toma decisões sozinho, sem um "chefe" central.
+## Stack usada
 
-Neste projeto, usamos **Orquestração**: um orquestrador central (a State Machine) decide o que acontece a cada etapa.
+- **MassTransit:** mensageria e implementação de Sagas.
+- **Automatonymous:** máquina de estados (state machine) para modelar o fluxo.
+- Transporte InMemory (simples para estudo). Fácil trocar por RabbitMQ ou outra abordagem.
 
-## Como funciona neste projeto
+## Entendendo o fluxo da Saga neste projeto
 
-- **MassTransit:** Biblioteca que facilita a comunicação entre serviços e a implementação de Sagas no .NET.
-- **Automatonymous:** Biblioteca usada pelo MassTransit para criar máquinas de estado (State Machines) de forma simples.
+Visão geral do ciclo de vida de um pedido e onde isso acontece no código:
 
+1) Pedido é enviado (API publica evento)
+```12:22:OrderController.cs
+    await _publishEndpoint.Publish<IOrderSubmitted>(new OrderSubmittedCommand { OrderId = orderId });
+```
+2) Orquestrador inicia a saga e transiciona para Submitted
+```20:38:OrderStateMachine.cs
+            Initially(
+                When(OrderSubmitted!)
+                    .Then(context => {
+                        Console.WriteLine($"[SAGA] Pedido recebido: {context.Data.OrderId}");
+                        context.Instance.OrderId = context.Data.OrderId;
+                    })
+                    .TransitionTo(Submitted!)
+                    .PublishAsync(context => {
+                        Console.WriteLine($"[SAGA] Publicando comando para processar pagamento do pedido: {context.Instance.OrderId}");
+                        return Task.FromResult<IProcessPayment>(new ProcessPaymentCommand {
+                            OrderId = context.Instance.OrderId
+                        });
+                    })
+            );
+```
+3) Consumer de pagamento processa e publica evento de sucesso
+```6:17:Consumers.cs
+public class ProcessPaymentConsumer : IConsumer<IProcessPayment>
+{
+    public async Task Consume(ConsumeContext<IProcessPayment> context)
+    {
+        Console.WriteLine($"[CONSUMER] Recebido comando para processar pagamento do pedido: {context.Message.OrderId}");
+        await Task.Delay(200);
+        Console.WriteLine($"[CONSUMER] Pagamento realizado com sucesso para pedido: {context.Message.OrderId}");
+        await context.Publish<IPaymentProcessed>(new IPaymentProcessedImpl {
+            OrderId = context.Message.OrderId,
+            PaymentId = Guid.NewGuid()
+        });
+    }
+}
+```
+4) Orquestrador recebe `PaymentProcessed`, vai para Paid e publica agendamento de entrega
+```40:56:OrderStateMachine.cs
+            During(Submitted!,
+                When(PaymentProcessed!)
+                    .Then(context => {
+                        Console.WriteLine($"[SAGA] Pagamento processado para pedido: {context.Instance.OrderId}, PaymentId: {context.Data.PaymentId}");
+                        context.Instance.PaymentId = context.Data.PaymentId;
+                    })
+                    .TransitionTo(Paid!)
+                    .Then(context => {
+                        Console.WriteLine($"[SAGA] Estado do pedido {context.Instance.OrderId} mudou para: Paid");
+                    })
+                    .PublishAsync(context => {
+                        Console.WriteLine($"[SAGA] Publicando comando para agendar entrega do pedido: {context.Instance.OrderId}");
+                        return Task.FromResult<IScheduleDelivery>(new ScheduleDeliveryCommand {
+                            OrderId = context.Instance.OrderId
+                        });
+                    })
+            );
+```
+5) Consumer de entrega agenda e publica conclusão (opcional)
+```20:29:Consumers.cs
+public class DeliveryConsumer : IConsumer<IScheduleDelivery>
+{
+    public async Task Consume(ConsumeContext<IScheduleDelivery> context)
+    {
+        Console.WriteLine($"[CONSUMER] Recebido comando para agendar entrega do pedido: {context.Message.OrderId}");
+        await Task.Delay(200);
+        Console.WriteLine($"[CONSUMER] Entrega agendada para pedido: {context.Message.OrderId}");
+        await context.Publish(new OrderCompletedEvent());
+    }
+}
+```
 
-### Fluxo básico implementado
-1. **Pedido é criado** (`OrderSubmitted`)
-2. O orquestrador envia comando para processar pagamento (`ProcessPayment`)
-3. Se o pagamento for aprovado (`PaymentProcessed`), agenda a entrega (`ScheduleDelivery`)
-4. Se o pagamento falhar, cancela o pedido
+Correlacionamos a saga por `OrderId` e, para facilitar, usamos o próprio `OrderId` como `CorrelationId`:
+```20:24:OrderStateMachine.cs
+            Event(() => OrderSubmitted, x =>
+            {
+                x.CorrelateById(context => context.Message.OrderId);
+                x.SelectId(context => context.Message.OrderId);
+            });
+```
 
-Tudo isso é feito de forma assíncrona, simulando como seria em um ambiente de microsserviços.
+## Como rodar
 
-**Importante:**
-Para que a saga funcione corretamente, sempre publique eventos usando classes concretas que implementam a interface do evento, e não tipos anônimos. Exemplo:
+1) Iniciar a API
+- `dotnet run`
 
-```csharp
-// ERRADO (não será roteado para a saga):
+2) Disparar o fluxo
+- `POST http://localhost:6000/api/order`
+
+3) Ver logs esperados (ordem aproximada)
+- [SAGA] Pedido recebido: {OrderId}
+- [SAGA] Publicando comando para processar pagamento do pedido: {OrderId}
+- [CONSUMER] Recebido comando para processar pagamento do pedido: {OrderId}
+- [CONSUMER] Pagamento realizado com sucesso para pedido: {OrderId}
+- [SAGA] Pagamento processado para pedido: {OrderId}, PaymentId: {PaymentId}
+- [SAGA] Estado do pedido {OrderId} mudou para: Paid
+- [SAGA] Publicando comando para agendar entrega do pedido: {OrderId}
+- [CONSUMER] Recebido comando para agendar entrega do pedido: {OrderId}
+- [CONSUMER] Entrega agendada para pedido: {OrderId}
+
+## Pontos de atenção (para não cair em armadilhas)
+
+- Publique sempre eventos/comandos com classes concretas que implementam a interface, nunca tipos anônimos:
+```43:48:README.md
+// ERRADO
 await _publishEndpoint.Publish<IOrderSubmitted>(new { OrderId = orderId });
-
-// CERTO:
+// CERTO
 await _publishEndpoint.Publish<IOrderSubmitted>(new OrderSubmittedCommand { OrderId = orderId });
 ```
-Assim, o MassTransit consegue correlacionar e entregar o evento para a saga corretamente.
+- Garanta que o bus do MassTransit está inicializado junto do host web:
+```9:21:Program.cs
+builder.Services.AddMassTransit(x =>
+{
+    x.AddSagaStateMachine<OrderStateMachine, OrderState>()
+        .InMemoryRepository();
+    x.AddConsumer<ProcessPaymentConsumer>();
+    x.AddConsumer<DeliveryConsumer>();
+    x.UsingInMemory((context, cfg) => { cfg.ConfigureEndpoints(context); });
+});
+builder.Services.AddMassTransitHostedService();
+```
+- Use `Publish` em vez de `Send` enquanto estiver estudando com InMemory, para reduzir acoplamento e evitar filas nomeadas.
 
-## Principais arquivos
-- `OrderState.cs`: Guarda o estado atual de cada pedido na saga.
-- `OrderStateMachine.cs`: Define o fluxo da saga (quem faz o quê e quando).
-- `Consumers.cs`: Simula os serviços de pagamento e entrega.
-- `OrderController.cs`: Endpoint WebAPI para criar um novo pedido e iniciar a saga.
-- `Program.cs`: Configura o MassTransit e a WebAPI.
+## Estrutura (arquivos principais)
 
-## Como testar
-1. Rode o projeto (`dotnet run`)
-2. Faça um POST para `/api/order` (pode usar Postman, HTTPie, Insomnia etc.)
-3. Veja no console o fluxo da saga acontecendo.
+- `OrderState.cs`: estado da saga (CurrentState, OrderId, PaymentId, ...)
+- `OrderStateMachine.cs`: regras do fluxo e transições de estado
+- `Consumers.cs`: simulações de pagamento e entrega
+- `OrderController.cs`: endpoint para iniciar o pedido
+- `Program.cs`: configuração MassTransit + WebAPI
 
-## Conceitos importantes
-- **State Machine:** Uma máquina de estados controla em que etapa do processo cada pedido está.
-- **Eventos:** Mensagens que indicam que algo aconteceu (ex: pagamento aprovado).
-- **Comandos:** Mensagens que pedem para um serviço fazer algo (ex: processar pagamento).
-- **Compensação:** Se algo falhar, a saga pode "desfazer" etapas anteriores (ex: cancelar pedido).
+## Próximos passos
 
-## Por que usar Saga?
-- Garante consistência entre vários serviços
-- Permite lidar com falhas de forma controlada
-- Facilita a manutenção e evolução do sistema
+- Persistir o estado da saga (EF Core + Outbox)
+- Observabilidade (ILogger, Serilog, OpenTelemetry)
+- Tratamento de erros e compensações reais
+- Trocar InMemory por RabbitMQ para filas reais
 
 ---
 
-_Este projeto é um ponto de partida simples. O importante é entender o fluxo e como a orquestração centraliza o controle das etapas._
-
-
-### Melhorias Futuras 
-- Adicionar persistência
-- Logs
-- Tratamento de erros
+Este repositório é focado em clareza e aprendizado rápido do padrão Saga por Orquestração. Fique à vontade para abrir issues/sugestões.
