@@ -1,0 +1,356 @@
+using System;
+using System.Threading.Tasks;
+using MassTransit;
+using MassTransit.Saga;
+using Automatonymous;
+using System.Threading;
+
+namespace OrderSagaDemo
+{
+    // ===== mensagens / contratos =====
+    public interface IOrderSubmitted
+    {
+        Guid OrderId { get; }
+        bool FailPayment { get; } // usado apenas para simular falha no payment
+    }
+
+    public interface IProcessPayment
+    {
+        Guid OrderId { get; }
+        bool FailPayment { get; }
+    }
+
+    public interface IPaymentProcessed
+    {
+        Guid OrderId { get; }
+        Guid PaymentId { get; }
+    }
+
+    public interface IPaymentFailed
+    {
+        Guid OrderId { get; }
+        string Reason { get; }
+    }
+
+    public interface IScheduleDelivery
+    {
+        Guid OrderId { get; }
+    }
+
+    public interface IDeliveryScheduled
+    {
+        Guid OrderId { get; }
+        Guid DeliveryId { get; }
+    }
+
+    public interface IDeliveryFailed
+    {
+        Guid OrderId { get; }
+        string Reason { get; }
+    }
+
+    public interface IRefundPayment
+    {
+        Guid OrderId { get; }
+        Guid PaymentId { get; }
+    }
+
+    public interface IPaymentRefunded
+    {
+        Guid OrderId { get; }
+        Guid PaymentId { get; }
+    }
+
+    public interface ICancelOrder
+    {
+        Guid OrderId { get; }
+        string Reason { get; }
+    }
+
+    // ===== Saga state =====
+    public class OrderState : SagaStateMachineInstance
+    {
+        public Guid CorrelationId { get; set; }
+
+        // Automatonymous requer CurrentState
+        public string CurrentState { get; set; }
+
+        // dados
+        public Guid OrderId { get; set; }
+        public Guid? PaymentId { get; set; }
+        public Guid? DeliveryId { get; set; }
+
+        // timestamps / extras
+        public DateTime? SubmittedAt { get; set; }
+        public DateTime? UpdatedAt { get; set; }
+
+        // usado para rastrear quando a saga termina
+        public int? RetryCount { get; set; }
+    }
+
+    // ===== State machine (orquestrador) =====
+    public class OrderStateMachine : MassTransitStateMachine<OrderState>
+    {
+        public State Submitted { get; private set; }
+        public State Paid { get; private set; }
+        public State DeliveryScheduledState { get; private set; }
+        public State Completed { get; private set; }
+        public State Cancelled { get; private set; }
+
+        // eventos que o SAGA escuta (chegam via Publish)
+        public Event<IOrderSubmitted> OrderSubmitted { get; private set; }
+        public Event<IPaymentProcessed> PaymentProcessed { get; private set; }
+        public Event<IPaymentFailed> PaymentFailed { get; private set; }
+        public Event<IDeliveryScheduled> DeliveryScheduled { get; private set; }
+        public Event<IDeliveryFailed> DeliveryFailed { get; private set; }
+        public Event<IPaymentRefunded> PaymentRefunded { get; private set; }
+
+        public OrderStateMachine()
+        {
+            InstanceState(x => x.CurrentState);
+
+            Event(() => OrderSubmitted, x => x.CorrelateById(m => m.Message.OrderId));
+            Event(() => PaymentProcessed, x => x.CorrelateById(m => m.Message.OrderId));
+            Event(() => PaymentFailed, x => x.CorrelateById(m => m.Message.OrderId));
+            Event(() => DeliveryScheduled, x => x.CorrelateById(m => m.Message.OrderId));
+            Event(() => DeliveryFailed, x => x.CorrelateById(m => m.Message.OrderId));
+            Event(() => PaymentRefunded, x => x.CorrelateById(m => m.Message.OrderId));
+
+            Initially(
+                When(OrderSubmitted)
+                    .Then(context =>
+                    {
+                        context.Instance.OrderId = context.Data.OrderId;
+                        context.Instance.SubmittedAt = DateTime.UtcNow;
+                        context.Instance.UpdatedAt = DateTime.UtcNow;
+                        Console.WriteLine($"[Saga] Pedido recebido: {context.Instance.OrderId}. Enviando comando de pagamento...");
+                    })
+                    .TransitionTo(Submitted)
+                    // envia comando para ProcessPayment (PaymentService consumer)
+                    .SendAsync(new Uri("queue:payment-service"), context => Task.FromResult<IProcessPayment>(new
+                    {
+                        OrderId = context.Instance.OrderId,
+                        FailPayment = context.Data.FailPayment
+                    }))
+            );
+
+            During(Submitted,
+                When(PaymentProcessed)
+                    .Then(context =>
+                    {
+                        context.Instance.PaymentId = context.Data.PaymentId;
+                        context.Instance.UpdatedAt = DateTime.UtcNow;
+                        Console.WriteLine($"[Saga] Pagamento processado ({context.Data.PaymentId}) para pedido {context.Instance.OrderId}. Agendando entrega...");
+                    })
+                    .TransitionTo(Paid)
+                    .SendAsync(new Uri("queue:delivery-service"), context => Task.FromResult<IScheduleDelivery>(new
+                    {
+                        OrderId = context.Instance.OrderId
+                    })),
+
+                When(PaymentFailed)
+                    .Then(context =>
+                    {
+                        context.Instance.UpdatedAt = DateTime.UtcNow;
+                        Console.WriteLine($"[Saga] Pagamento falhou para pedido {context.Instance.OrderId}: {context.Data.Reason}. Iniciando cancelamento do pedido...");
+                    })
+                    // cancelar pedido: enviar comando para PedidoService (aqui representado por um consumer que apenas loga)
+                    .SendAsync(new Uri("queue:order-service"), context => Task.FromResult<ICancelOrder>(new
+                    {
+                        OrderId = context.Instance.OrderId,
+                        Reason = $"Pagamento falhou: {context.Data.Reason}"
+                    }))
+                    .TransitionTo(Cancelled)
+                    .Then(context => Console.WriteLine($"[Saga] Pedido {context.Instance.OrderId} cancelado (compensação concluída)."))
+            );
+
+            During(Paid,
+                When(DeliveryScheduled)
+                    .Then(context =>
+                    {
+                        context.Instance.DeliveryId = context.Data.DeliveryId;
+                        context.Instance.UpdatedAt = DateTime.UtcNow;
+                        Console.WriteLine($"[Saga] Entrega agendada ({context.Data.DeliveryId}) para pedido {context.Instance.OrderId}. Finalizando saga...");
+                    })
+                    .TransitionTo(Completed)
+                    .Then(context => Console.WriteLine($"[Saga] Pedido {context.Instance.OrderId} COMPLETO.")),
+
+                When(DeliveryFailed)
+                    .Then(context =>
+                    {
+                        context.Instance.UpdatedAt = DateTime.UtcNow;
+                        Console.WriteLine($"[Saga] Falha na entrega para pedido {context.Instance.OrderId}: {context.Data.Reason}. Iniciando compensação (estorno)...");
+                    })
+                    // compensação: estornar pagamento
+                    .SendAsync(new Uri("queue:payment-service"), context => Task.FromResult<IRefundPayment>(new
+                    {
+                        OrderId = context.Instance.OrderId,
+                        PaymentId = context.Instance.PaymentId ?? Guid.Empty
+                    }))
+                    .TransitionTo(Cancelled)
+            );
+
+            During(Cancelled,
+                When(PaymentRefunded)
+                    .Then(context =>
+                    {
+                        Console.WriteLine($"[Saga] Pagamento {context.Data.PaymentId} estornado para pedido {context.Instance.OrderId}. Cancelamento concluído.");
+                    })
+                    .ThenAsync(context => Task.CompletedTask) // placeholder
+                    .Finalize()
+            );
+
+            During(Completed, Ignore(PaymentRefunded));
+
+            SetCompletedWhenFinalized();
+        }
+    }
+
+    // ===== Consumers (simulam os serviços) =====
+
+    // PaymentService: escuta IProcessPayment e IRefundPayment
+    public class ProcessPaymentConsumer :
+        IConsumer<IProcessPayment>,
+        IConsumer<IRefundPayment>,
+        IConsumer<ICancelOrder>
+    {
+        public async Task Consume(ConsumeContext<IProcessPayment> context)
+        {
+            Console.WriteLine($"[PaymentService] Processando pagamento para pedido {context.Message.OrderId}...");
+            await Task.Delay(500); // simula latência
+
+            if (context.Message.FailPayment)
+            {
+                Console.WriteLine($"[PaymentService] Simulando falha de pagamento para {context.Message.OrderId}.");
+                await context.Publish<IPaymentFailed>(new
+                {
+                    OrderId = context.Message.OrderId,
+                    Reason = "Cartão recusado"
+                });
+                return;
+            }
+
+            var paymentId = Guid.NewGuid();
+            Console.WriteLine($"[PaymentService] Pagamento OK. PaymentId: {paymentId}");
+            await context.Publish<IPaymentProcessed>(new
+            {
+                OrderId = context.Message.OrderId,
+                PaymentId = paymentId
+            });
+        }
+
+        public async Task Consume(ConsumeContext<IRefundPayment> context)
+        {
+            Console.WriteLine($"[PaymentService] Recebido pedido de estorno para payment {context.Message.PaymentId} (order {context.Message.OrderId})...");
+            await Task.Delay(300);
+            Console.WriteLine($"[PaymentService] Estorno realizado: {context.Message.PaymentId}");
+            await context.Publish<IPaymentRefunded>(new
+            {
+                OrderId = context.Message.OrderId,
+                PaymentId = context.Message.PaymentId
+            });
+        }
+
+        // opcional: consumer para ICancelOrder só para log
+        public Task Consume(ConsumeContext<ICancelOrder> context)
+        {
+            Console.WriteLine($"[OrderService] Cancelando pedido {context.Message.OrderId}: {context.Message.Reason}");
+            return Task.CompletedTask;
+        }
+    }
+
+    // DeliveryService: escuta IScheduleDelivery
+    public class DeliveryConsumer : IConsumer<IScheduleDelivery>
+    {
+        public async Task Consume(ConsumeContext<IScheduleDelivery> context)
+        {
+            Console.WriteLine($"[DeliveryService] Agendando entrega para pedido {context.Message.OrderId}...");
+            await Task.Delay(400);
+
+            // Simularemos sucesso sempre aqui — se quiser testar falha, você pode condicionar a OrderId ou adicionar flag
+            var deliveryId = Guid.NewGuid();
+            Console.WriteLine($"[DeliveryService] Entrega agendada: {deliveryId} para pedido {context.Message.OrderId}");
+            await context.Publish<IDeliveryScheduled>(new
+            {
+                OrderId = context.Message.OrderId,
+                DeliveryId = deliveryId
+            });
+        }
+    }
+
+    // ===== Programa principal =====
+    class Program
+    {
+        static async Task Main(string[] args)
+        {
+            Console.Title = "OrderSagaDemo - MassTransit InMemory SAGA";
+
+            // instancia a saga/state machine e repositório em memória
+            var machine = new OrderStateMachine();
+            var repository = new InMemorySagaRepository<OrderState>();
+
+            // configura o bus MassTransit (in-memory transport)
+            var busControl = Bus.Factory.CreateUsingInMemory(cfg =>
+            {
+                cfg.ReceiveEndpoint("payment-service", e =>
+                {
+                    // consumer que atende ProcessPayment e RefundPayment e CancelOrder (logs)
+                    e.Consumer<ProcessPaymentConsumer>();
+                });
+
+                cfg.ReceiveEndpoint("delivery-service", e =>
+                {
+                    e.Consumer<DeliveryConsumer>();
+                });
+
+                cfg.ReceiveEndpoint("order-service", e =>
+                {
+                    // endpoint para comandos de cancelamento de pedido (simples log)
+                    e.Consumer<ProcessPaymentConsumer>(); // reuse para log do cancelamento (Consume ICancelOrder)
+                });
+
+                // registra o state machine saga (orquestrador) com repositório em memória
+                cfg.ReceiveEndpoint("order-saga", e =>
+                {
+                    e.StateMachineSaga(machine, repository);
+                });
+            });
+
+            await busControl.StartAsync();
+            try
+            {
+                Console.WriteLine("Bus iniciado.");
+
+                // Publica um pedido que será **sucesso**
+                var orderIdSuccess = Guid.NewGuid();
+                await busControl.Publish<IOrderSubmitted>(new
+                {
+                    OrderId = orderIdSuccess,
+                    FailPayment = false
+                });
+
+                // Publica um pedido que **falha no pagamento** (vai disparar compensação)
+                var orderIdFail = Guid.NewGuid();
+                await busControl.Publish<IOrderSubmitted>(new
+                {
+                    OrderId = orderIdFail,
+                    FailPayment = true
+                });
+
+                // aguardar para ver o fluxo no console
+                Console.WriteLine("Pedidos publicados. Aguardando processamento (5s)...");
+                await Task.Delay(5000);
+
+                Console.WriteLine("Pressione Ctrl+C para encerrar (ou aguarde mais 3s)...");
+                await Task.Delay(3000);
+            }
+            finally
+            {
+                await busControl.StopAsync();
+            }
+        }
+    }
+}
+
+
+

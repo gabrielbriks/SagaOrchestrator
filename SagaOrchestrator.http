@@ -1,0 +1,8 @@
+@SagaOrchestrator_HostAddress = http://localhost:6000/api
+
+GET {{SagaOrchestrator_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###
+
+POST {{SagaOrchestrator_HostAddress}}/order
